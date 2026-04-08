@@ -1,0 +1,29 @@
+server:
+  port: 8888
+
+spring:
+  application:
+    name: config-server
+  profiles:
+    active: native
+  cloud:
+    config:
+      server:
+        native:
+          search-locations: classpath:/configs
+        git:
+          # Alternative: use Git backend for production
+          # uri: https://github.com/your-org/trading-config
+          # default-label: main
+          clone-on-start: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,env,refresh
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka/

@@ -1,0 +1,123 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: api-gateway
+
+  cloud:
+    gateway:
+      globalcors:
+        cors-configurations:
+          '[/**]':
+            allowedOrigins: "*"
+            allowedMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+            allowedHeaders: "*"
+            maxAge: 3600
+
+      default-filters:
+        - DedupeResponseHeader=Access-Control-Allow-Credentials Access-Control-Allow-Origin
+        - name: RequestRateLimiter
+          args:
+            redis-rate-limiter.replenishRate: 100
+            redis-rate-limiter.burstCapacity: 200
+            key-resolver: "#{@ipKeyResolver}"
+
+      routes:
+        # Trading API
+        - id: trading-api
+          uri: lb://trading-api
+          predicates:
+            - Path=/api/v1/trading/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: trading-api-cb
+                fallbackUri: forward:/fallback/trading
+            - name: Retry
+              args:
+                retries: 3
+                statuses: BAD_GATEWAY, SERVICE_UNAVAILABLE
+                methods: GET
+                backoff:
+                  firstBackoff: 10ms
+                  maxBackoff: 50ms
+                  factor: 2
+            - AddRequestHeader=X-Gateway-Version, 1.0
+            - AddResponseHeader=X-Response-Time, "%{time_millis}"
+
+        # Auth
+        - id: auth
+          uri: lb://trading-api
+          predicates:
+            - Path=/api/v1/auth/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: auth-cb
+
+        # Portfolio
+        - id: portfolio
+          uri: lb://trading-api
+          predicates:
+            - Path=/api/v1/portfolio/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: portfolio-cb
+
+        # Analytics
+        - id: analytics
+          uri: lb://trading-api
+          predicates:
+            - Path=/api/v1/analytics/**
+
+        # WebSocket passthrough
+        - id: websocket-trading
+          uri: lb:ws://trading-api
+          predicates:
+            - Path=/ws/**
+
+        # Market data SSE
+        - id: market-stream
+          uri: lb://trading-api
+          predicates:
+            - Path=/api/v1/trading/market/stream/**
+
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka/
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus,gateway
+  endpoint:
+    gateway:
+      enabled: true
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      trading-api-cb:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+      auth-cb:
+        slidingWindowSize: 5
+        failureRateThreshold: 60
+      portfolio-cb:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+
+logging:
+  level:
+    org.springframework.cloud.gateway: DEBUG
+    reactor.netty: INFO

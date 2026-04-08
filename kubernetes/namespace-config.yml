@@ -1,0 +1,67 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: trading
+  labels:
+    name: trading
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trading-config
+  namespace: trading
+data:
+  redis-host: "redis-service"
+  kafka-bootstrap-servers: "kafka-service:9092"
+  eureka-url: "http://eureka-service:8761/eureka/"
+  mongodb-database: "tradingdb"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: trading-secrets
+  namespace: trading
+type: Opaque
+stringData:
+  mongodb-uri: "mongodb://admin:password123@mongodb-service:27017/tradingdb?authSource=admin"
+  jwt-secret: "mySecretKeyForJWTSigningTradingPlatform2024!"
+  redis-password: ""
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: trading-api-sa
+  namespace: trading
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: trading-ingress
+  namespace: trading
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # WebSocket support
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - trading.example.com
+      secretName: trading-tls
+  rules:
+    - host: trading.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway
+                port:
+                  number: 8080

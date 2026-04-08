@@ -1,0 +1,273 @@
+name: Trading Platform CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/trading
+  JAVA_VERSION: '21'
+
+jobs:
+  # ─────────────────────────────────────────
+  # Stage 1: Build & Unit Tests
+  # ─────────────────────────────────────────
+  build-and-test:
+    name: Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Build all modules
+        run: mvn clean compile -q
+
+      - name: Run unit tests
+        run: mvn test -pl trading-api --no-transfer-progress
+
+      - name: Generate test report
+        if: always()
+        uses: dorny/test-reporter@v1
+        with:
+          name: Unit Test Results
+          path: '**/target/surefire-reports/*.xml'
+          reporter: java-junit
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: '**/target/site/jacoco/jacoco.xml'
+
+      - name: Cache Maven packages
+        uses: actions/cache@v3
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: ${{ runner.os }}-maven-
+
+  # ─────────────────────────────────────────
+  # Stage 2: Integration Tests
+  # ─────────────────────────────────────────
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    services:
+      mongodb:
+        image: mongo:7.0
+        ports:
+          - 27017:27017
+        env:
+          MONGO_INITDB_ROOT_USERNAME: admin
+          MONGO_INITDB_ROOT_PASSWORD: password123
+      redis:
+        image: redis:7.2-alpine
+        ports:
+          - 6379:6379
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Run integration tests
+        run: |
+          mvn verify -pl trading-api \
+            -Dspring.data.mongodb.uri=mongodb://admin:password123@localhost:27017/tradingdb?authSource=admin \
+            -Dspring.data.redis.host=localhost \
+            --no-transfer-progress
+
+  # ─────────────────────────────────────────
+  # Stage 3: Security Scan (SAST)
+  # ─────────────────────────────────────────
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run OWASP Dependency Check
+        uses: dependency-check/Dependency-Check_Action@main
+        with:
+          project: 'trading-platform'
+          path: '.'
+          format: 'HTML'
+          args: >
+            --enableRetired
+            --failBuildOnCVSS 8
+
+      - name: Upload OWASP report
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: dependency-check-report
+          path: reports/
+
+      - name: CodeQL Analysis
+        uses: github/codeql-action/analyze@v2
+        with:
+          languages: java
+
+  # ─────────────────────────────────────────
+  # Stage 4: Build & Push Docker Images
+  # ─────────────────────────────────────────
+  docker-build:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: [ integration-tests, security-scan ]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    strategy:
+      matrix:
+        service: [ trading-api, api-gateway, config-server ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: ./${{ matrix.service }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ─────────────────────────────────────────
+  # Stage 5: Performance Tests
+  # ─────────────────────────────────────────
+  performance-test:
+    name: Performance Tests (k6)
+    runs-on: ubuntu-latest
+    needs: docker-build
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start test environment
+        run: |
+          docker compose up -d mongodb redis kafka
+          sleep 20
+          docker compose up -d trading-api
+          sleep 30
+
+      - name: Run k6 load tests
+        uses: grafana/k6-action@v0.3.1
+        with:
+          filename: performance/load-test.js
+          flags: --out json=performance/results.json
+
+      - name: Upload performance results
+        uses: actions/upload-artifact@v3
+        with:
+          name: k6-results
+          path: performance/results.json
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  # ─────────────────────────────────────────
+  # Stage 6: Deploy to Staging
+  # ─────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: performance-test
+    environment: staging
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        uses: azure/k8s-set-context@v3
+        with:
+          kubeconfig: ${{ secrets.KUBE_CONFIG_STAGING }}
+
+      - name: Deploy to staging namespace
+        run: |
+          kubectl apply -f kubernetes/namespace-config.yml
+          kubectl set image deployment/trading-api \
+            trading-api=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-trading-api:main-${{ github.sha }} \
+            -n trading-staging
+          kubectl rollout status deployment/trading-api -n trading-staging --timeout=5m
+
+  # ─────────────────────────────────────────
+  # Stage 7: Canary Deploy to Production
+  # ─────────────────────────────────────────
+  deploy-production:
+    name: Canary Deploy to Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    environment: production
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl (Production)
+        uses: azure/k8s-set-context@v3
+        with:
+          kubeconfig: ${{ secrets.KUBE_CONFIG_PROD }}
+
+      - name: Canary deployment (20% traffic)
+        run: |
+          # Scale canary to 1 replica (20% of 5 total)
+          kubectl apply -f kubernetes/trading-api-canary.yml
+          kubectl rollout status deployment/trading-api-canary -n trading --timeout=5m
+
+      - name: Monitor canary for 5 minutes
+        run: |
+          echo "Monitoring canary deployment..."
+          sleep 300
+          # Check error rate via Prometheus API
+          ERROR_RATE=$(curl -s "http://prometheus:9090/api/v1/query?query=rate(http_server_requests_seconds_count{status=~'5..', app='trading-api-canary'}[5m])" \
+            | jq '.data.result[0].value[1]' -r)
+          echo "Canary error rate: $ERROR_RATE"
+          if (( $(echo "$ERROR_RATE > 0.01" | bc -l) )); then
+            echo "High error rate detected, rolling back canary"
+            kubectl delete -f kubernetes/trading-api-canary.yml
+            exit 1
+          fi
+
+      - name: Full production rollout
+        run: |
+          kubectl set image deployment/trading-api \
+            trading-api=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-trading-api:main-${{ github.sha }} \
+            -n trading
+          kubectl rollout status deployment/trading-api -n trading --timeout=10m
+          kubectl delete -f kubernetes/trading-api-canary.yml
